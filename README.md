@@ -1,4 +1,4 @@
-# ESP32 WROOM + SHT31: temperature dan kelembapan via MQTT
+# ESP32 WROOM + SHT31: Monitoring Temperature dan Kelembapan via MQTT
 
 Firmware membaca suhu dan kelembapan dari SHT31 setiap 5 detik, menampilkan nilainya melalui Serial Monitor, lalu mengirimkannya sebagai JSON melalui MQTT. Home Assistant menemukan dua entitas sensor secara otomatis melalui MQTT Discovery.
 
