@@ -6,6 +6,8 @@
 #include <WebServer.h>
 #include <WiFi.h>
 #include <Wire.h>
+#include <esp_system.h>
+#include <esp_random.h>
 
 namespace {
 constexpr uint8_t SDA_PIN = 21;
@@ -14,6 +16,7 @@ constexpr uint32_t SENSOR_INTERVAL_MS = 5000;
 constexpr uint32_t WIFI_RETRY_INTERVAL_MS = 10000;
 constexpr uint32_t WIFI_AP_FALLBACK_MS = 30000;
 constexpr uint32_t MQTT_RETRY_INTERVAL_MS = 5000;
+constexpr uint32_t MQTT_SETUP_AP_DURATION_MS = 10UL * 60UL * 1000UL;
 constexpr char SETUP_AP_PASSWORD[] = "sht31setup";
 
 struct Settings {
@@ -24,7 +27,7 @@ struct Settings {
   String mqttUser;
   String mqttPassword;
   String topicPrefix;
-  String discoveryPrefix;
+  String discoveryPrefix = "homeassistant";
 };
 
 Settings settings;
@@ -35,10 +38,15 @@ PubSubClient mqtt(networkClient);
 Adafruit_SHT31 sht31 = Adafruit_SHT31();
 
 String deviceId;
+String deviceName;
 String stateTopic;
 String availabilityTopic;
+String setupApCommandTopic;
 bool sensorReady = false;
 bool setupApActive = false;
+bool mqttSetupApActive = false;
+uint8_t pendingSetupApCommand = 0;
+uint32_t mqttSetupApStarted = 0;
 uint32_t lastSensorRead = 0;
 uint32_t lastWifiAttempt = 0;
 uint32_t disconnectedSince = 0;
@@ -68,8 +76,33 @@ String makeDeviceId() {
   return "esp32_sht31_" + mac;
 }
 
+String randomDeviceName() {
+  constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+  char name[7] = {};
+  bool hasLetter, hasDigit;
+  do {
+    hasLetter = hasDigit = false;
+    for (uint8_t i = 0; i < 6; ++i) {
+      name[i] = alphabet[esp_random() % (sizeof(alphabet) - 1)];
+      hasLetter |= name[i] >= 'A' && name[i] <= 'Z';
+      hasDigit |= name[i] >= '0' && name[i] <= '9';
+    }
+  } while (!hasLetter || !hasDigit);
+  return String(name);
+}
+
 void loadSettings() {
-  preferences.begin("sht31mon", true);
+  deviceName = randomDeviceName();
+  // Read-write mode creates the namespace on first boot.
+  if (!preferences.begin("sht31mon", false)) {
+    Serial.println(F("[NVS] Gagal membuka konfigurasi; menggunakan default/setup AP"));
+    return;
+  }
+  if (preferences.isKey("device_name")) {
+    deviceName = preferences.getString("device_name", deviceName);
+  } else if (preferences.putString("device_name", deviceName) != deviceName.length()) {
+    Serial.println(F("[NVS] Gagal menyimpan device name; nama dapat berubah setelah restart"));
+  }
   settings.wifiSsid = preferences.getString("wifi_ssid", "");
   settings.wifiPassword = preferences.getString("wifi_pass", "");
   settings.mqttHost = preferences.getString("mqtt_host", "");
@@ -79,19 +112,29 @@ void loadSettings() {
   settings.topicPrefix = preferences.getString("topic", "");
   settings.discoveryPrefix = preferences.getString("discovery", "homeassistant");
   preferences.end();
+  Serial.println(settings.wifiSsid.length() ? F("[NVS] Konfigurasi Wi-Fi tersedia")
+                                          : F("[NVS] Wi-Fi belum dikonfigurasi"));
 }
 
-void saveSettings() {
-  preferences.begin("sht31mon", false);
-  preferences.putString("wifi_ssid", settings.wifiSsid);
-  preferences.putString("wifi_pass", settings.wifiPassword);
-  preferences.putString("mqtt_host", settings.mqttHost);
-  preferences.putUShort("mqtt_port", settings.mqttPort);
-  preferences.putString("mqtt_user", settings.mqttUser);
-  preferences.putString("mqtt_pass", settings.mqttPassword);
-  preferences.putString("topic", settings.topicPrefix);
-  preferences.putString("discovery", settings.discoveryPrefix);
+bool saveSettings() {
+  if (!preferences.begin("sht31mon", false)) return false;
+  bool saved = true;
+  // Core 2.x returns zero for both a successfully stored empty string and failure.
+  auto putString = [](const char* key, const String& value) {
+    size_t written = preferences.putString(key, value);
+    if (value.length()) return written == value.length();
+    return preferences.isKey(key) && preferences.getString(key, "invalid").length() == 0;
+  };
+  saved &= putString("wifi_ssid", settings.wifiSsid);
+  saved &= putString("wifi_pass", settings.wifiPassword);
+  saved &= putString("mqtt_host", settings.mqttHost);
+  saved &= preferences.putUShort("mqtt_port", settings.mqttPort) == sizeof(uint16_t);
+  saved &= putString("mqtt_user", settings.mqttUser);
+  saved &= putString("mqtt_pass", settings.mqttPassword);
+  saved &= putString("topic", settings.topicPrefix);
+  saved &= putString("discovery", settings.discoveryPrefix);
   preferences.end();
+  return saved;
 }
 
 String configPage() {
@@ -102,14 +145,19 @@ String configPage() {
       "body{font:16px system-ui;max-width:620px;margin:2rem auto;padding:0 1rem;"
       "background:#f4f6f8;color:#17202a}main{background:white;padding:1.5rem;"
       "border-radius:12px}label{display:block;margin:.9rem 0 .25rem}"
-      "input{box-sizing:border-box;width:100%;padding:.65rem;border:1px solid #aab;"
+      "input,select{box-sizing:border-box;width:100%;padding:.65rem;border:1px solid #aab;"
       "border-radius:6px}button{margin-top:1.2rem;padding:.7rem 1.2rem;"
       "background:#1769aa;color:white;border:0;border-radius:6px}small{color:#555}"
       "</style></head><body><main><h1>ESP32 + SHT31</h1>"
       "<p>Isi Wi-Fi dan broker MQTT. Simpan konfigurasi akan me-restart ESP32.</p>"
       "<form method='post' action='/save'>");
 
-  page += F("<h2>Wi-Fi</h2><label>SSID</label><input name='wifi_ssid' required maxlength='32' value='");
+  page += F("<h2>Wi-Fi</h2><button type='button' id='scan'>Scan Wi-Fi</button>"
+            "<p id='scan-status' role='status' aria-live='polite'></p>"
+            "<label for='networks'>Jaringan tersedia</label>"
+            "<select id='networks' disabled><option value=''>Tekan Scan Wi-Fi</option></select>"
+            "<label for='wifi-ssid'>SSID terpilih / hidden SSID</label>"
+            "<input id='wifi-ssid' name='wifi_ssid' required maxlength='32' value='");
   page += htmlEscape(settings.wifiSsid);
   page += F("'><label>Password Wi-Fi</label><input name='wifi_password' type='password' "
             "autocomplete='new-password' placeholder='Kosongkan untuk mempertahankan password'>");
@@ -130,8 +178,97 @@ String configPage() {
   page += htmlEscape(settings.discoveryPrefix);
   page += F("'><small>Biasanya: homeassistant</small><br><button type='submit'>Simpan &amp; restart</button>"
             "</form><p><small>Alamat AP setup: ESP32-SHT31-XXXXXX, password: sht31setup</small></p>"
-            "</main></body></html>");
+            "</main>");
+  page += F(R"JS(<script>
+const scanButton = document.getElementById('scan');
+const networks = document.getElementById('networks');
+const scanStatus = document.getElementById('scan-status');
+networks.addEventListener('change', () => {
+  if (networks.value) document.getElementById('wifi-ssid').value = networks.value;
+});
+scanButton.addEventListener('click', async () => {
+  scanButton.disabled = true;
+  networks.disabled = true;
+  networks.replaceChildren(new Option('Pilih jaringan', ''));
+  scanStatus.textContent = 'Memindai Wi-Fi...';
+  try {
+    for (let attempt = 0; attempt < 15; ++attempt) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      let response, result;
+      try {
+        response = await fetch('/wifi-scan' + (attempt === 0 ? '?start=1' : ''),
+                               {cache: 'no-store', signal: controller.signal});
+        result = await response.json();
+      } finally {
+        clearTimeout(timer);
+      }
+      if (!response.ok) throw new Error(result.error || 'Scan Wi-Fi gagal.');
+      if (result.status === 'scanning') {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        continue;
+      }
+      result.networks.sort((a, b) => b.rssi - a.rssi);
+      const seen = new Set();
+      for (const network of result.networks) {
+        if (!network.ssid || seen.has(network.ssid)) continue;
+        seen.add(network.ssid);
+        networks.add(new Option(network.ssid + ' (' + network.rssi + ' dBm, ' +
+                                (network.secure ? 'terproteksi' : 'terbuka') + ')', network.ssid));
+      }
+      networks.disabled = seen.size === 0;
+      scanStatus.textContent = seen.size ? 'Pilih jaringan, lalu isi password Wi-Fi.' :
+        'Tidak ada jaringan ditemukan. Scan ulang atau masukkan SSID manual.';
+      return;
+    }
+    throw new Error('Scan melewati batas waktu. Coba lagi.');
+  } catch (error) {
+    scanStatus.textContent = error.name === 'AbortError' ?
+      'Koneksi ke ESP32 timeout. Coba scan lagi.' : error.message;
+  } finally {
+    scanButton.disabled = false;
+  }
+});
+</script></body></html>)JS");
   return page;
+}
+
+void handleWifiScan() {
+  webServer.sendHeader("Cache-Control", "no-store");
+  int16_t count = WiFi.scanComplete();
+  if (webServer.arg("start") == "1" && count != WIFI_SCAN_RUNNING) {
+    count = WiFi.scanNetworks(true);
+  }
+  if (count == WIFI_SCAN_RUNNING) {
+    webServer.send(202, "application/json", "{\"status\":\"scanning\"}");
+    return;
+  }
+  if (count < 0) {
+    WiFi.scanDelete();
+    webServer.send(503, "application/json", "{\"error\":\"Scan Wi-Fi gagal. Coba lagi.\"}");
+    return;
+  }
+
+  JsonDocument document;
+  document["status"] = "complete";
+  JsonArray networks = document["networks"].to<JsonArray>();
+  // WiFi scan accessors in core 2.x use uint8_t indices. Bound JSON memory usage.
+  for (int16_t i = 0; i < count && i < 50; ++i) {
+    String ssid = WiFi.SSID(i);
+    if (!ssid.length()) continue;
+    JsonObject network = networks.add<JsonObject>();
+    network["ssid"] = ssid;
+    network["rssi"] = WiFi.RSSI(i);
+    network["secure"] = WiFi.encryptionType(i) != WIFI_AUTH_OPEN;
+  }
+  WiFi.scanDelete();
+  if (document.overflowed()) {
+    webServer.send(503, "application/json", "{\"error\":\"Memori scan tidak cukup. Coba lagi.\"}");
+    return;
+  }
+  String payload;
+  serializeJson(document, payload);
+  webServer.send(200, "application/json", payload);
 }
 
 void handleSave() {
@@ -160,7 +297,11 @@ void handleSave() {
   if (wifiPassword.length()) settings.wifiPassword = wifiPassword;
   if (mqttPassword.length()) settings.mqttPassword = mqttPassword;
 
-  saveSettings();
+  if (!saveSettings()) {
+    Serial.println(F("[NVS] Gagal menyimpan konfigurasi"));
+    webServer.send(500, "text/plain; charset=utf-8", "Gagal menyimpan konfigurasi. Coba simpan kembali; lihat Serial Monitor.");
+    return;
+  }
   webServer.send(200, "text/html; charset=utf-8",
                  "<!doctype html><meta charset='utf-8'><p>Konfigurasi tersimpan. ESP32 akan restart...</p>");
   delay(800);
@@ -170,7 +311,11 @@ void handleSave() {
 void startSetupAP() {
   if (setupApActive) return;
 
-  WiFi.mode(WIFI_AP_STA);
+  Serial.println(F("[AP] Memulai setup access point"));
+  if (!WiFi.mode(WIFI_AP_STA)) {
+    Serial.println(F("[AP] Gagal mengaktifkan mode AP+STA"));
+    return;
+  }
   String suffix = deviceId.substring(deviceId.length() - 6);
   String apName = "ESP32-SHT31-" + suffix;
   if (!WiFi.softAP(apName.c_str(), SETUP_AP_PASSWORD)) {
@@ -189,6 +334,38 @@ void stopSetupAP() {
   WiFi.softAPdisconnect(true);
   WiFi.mode(WIFI_STA);
   setupApActive = false;
+}
+
+void handleMqttMessage(char* topic, byte* payload, unsigned int length) {
+  if (setupApCommandTopic != topic) return;
+  // PubSubClient payload is length-delimited, not null-terminated.
+  if (length == 2 && payload[0] == 'O' && payload[1] == 'N') {
+    pendingSetupApCommand = 1;
+  } else if (length == 3 && payload[0] == 'O' && payload[1] == 'F' && payload[2] == 'F') {
+    pendingSetupApCommand = 2;
+  } else {
+    Serial.println(F("[MQTT] Perintah setup AP tidak valid; gunakan ON/OFF"));
+  }
+}
+
+void handleSetupApCommand() {
+  // Run Wi-Fi changes outside the MQTT callback.
+  if (pendingSetupApCommand == 1) {
+    startSetupAP();
+    mqttSetupApActive = setupApActive;
+    mqttSetupApStarted = millis();
+    if (mqttSetupApActive) Serial.println(F("[AP] Setup via MQTT aktif selama 10 menit"));
+  } else if (pendingSetupApCommand == 2) {
+    mqttSetupApActive = false;
+    if (WiFi.status() == WL_CONNECTED) stopSetupAP();
+    Serial.println(F("[AP] Setup via MQTT dihentikan; fallback tetap tersedia jika Wi-Fi putus"));
+  }
+  pendingSetupApCommand = 0;
+  if (mqttSetupApActive && millis() - mqttSetupApStarted >= MQTT_SETUP_AP_DURATION_MS) {
+    mqttSetupApActive = false;
+    if (WiFi.status() == WL_CONNECTED) stopSetupAP();
+    Serial.println(F("[AP] Waktu setup via MQTT berakhir"));
+  }
 }
 
 bool connectWifi(uint32_t timeoutMs) {
@@ -218,10 +395,12 @@ void setupWebServer() {
     webServer.send(200, "text/html; charset=utf-8", configPage());
   });
   webServer.on("/save", HTTP_POST, handleSave);
+  webServer.on("/wifi-scan", HTTP_GET, handleWifiScan);
   webServer.onNotFound([]() {
     webServer.send(404, "text/plain; charset=utf-8", "Halaman tidak ditemukan. Buka /config.");
   });
   webServer.begin();
+  Serial.println(F("[HTTP] Web server siap, buka /config"));
 }
 
 String discoveryPayload(const char* measurement, const char* unit, const char* deviceClass) {
@@ -240,9 +419,9 @@ String discoveryPayload(const char* measurement, const char* unit, const char* d
   JsonObject device = document.createNestedObject("device");
   JsonArray identifiers = device.createNestedArray("identifiers");
   identifiers.add(deviceId);
-  device["name"] = "ESP32 SHT31";
-  device["manufacturer"] = "DIY";
-  device["model"] = "ESP32 WROOM + SHT31";
+  device["name"] = "ESP32-Dev-" + deviceName;
+  device["manufacturer"] = "DIY by V-Labs";
+  device["model"] = "ESP32-WROOM + SHT31";
 
   String payload;
   serializeJson(document, payload);
@@ -254,6 +433,28 @@ bool publishDiscovery(const char* measurement, const char* unit, const char* dev
                           measurement + "/config";
   String payload = discoveryPayload(measurement, unit, deviceClass);
   return mqtt.publish(discoveryTopic.c_str(), payload.c_str(), true);
+}
+
+bool publishSetupApDiscovery() {
+  JsonDocument document;
+  document["name"] = "Aktifkan AP konfigurasi";
+  document["unique_id"] = deviceId + "_setup_ap";
+  document["command_topic"] = setupApCommandTopic;
+  document["payload_press"] = "ON";
+  document["retain"] = false;
+  document["entity_category"] = "config";
+  document["icon"] = "mdi:access-point";
+  document["availability_topic"] = availabilityTopic;
+  JsonObject device = document["device"].to<JsonObject>();
+  device["identifiers"].to<JsonArray>().add(deviceId);
+  device["name"] = "ESP32-Dev-" + deviceName;
+  device["manufacturer"] = "DIY by V-Labs";
+  device["model"] = "ESP32-WROOM + SHT31";
+  device["configuration_url"] = "http://" + WiFi.localIP().toString() + "/config";
+  String payload;
+  serializeJson(document, payload);
+  String topic = settings.discoveryPrefix + "/button/" + deviceId + "/setup_ap/config";
+  return mqtt.publish(topic.c_str(), payload.c_str(), true);
 }
 
 void publishTelemetry() {
@@ -298,6 +499,12 @@ void connectMqtt() {
   }
 
   Serial.println(F("MQTT terhubung"));
+  if (!mqtt.subscribe(setupApCommandTopic.c_str(), 1)) {
+    Serial.println(F("[MQTT] Subscribe perintah setup AP gagal; mencoba ulang koneksi"));
+    mqtt.disconnect();
+    return;
+  }
+  if (!publishSetupApDiscovery()) Serial.println(F("[MQTT] Discovery tombol setup AP gagal"));
   mqtt.publish(availabilityTopic.c_str(), "online", true);
   if (!publishDiscovery("temperature", "°C", "temperature") ||
       !publishDiscovery("humidity", "%", "humidity")) {
@@ -310,43 +517,57 @@ void connectMqtt() {
 void setup() {
   Serial.begin(115200);
   delay(200);
+  Serial.printf("\n[BOOT] ESP32 SHT31 | reset_reason=%d | free_heap=%u\n",
+                static_cast<int>(esp_reset_reason()), ESP.getFreeHeap());
   loadSettings();
 
-  WiFi.mode(WIFI_STA);
+  Serial.println(F("[WiFi] Inisialisasi STA"));
+  if (!WiFi.mode(WIFI_STA)) Serial.println(F("[WiFi] Gagal mengaktifkan mode STA"));
   WiFi.setSleep(false);
   deviceId = makeDeviceId();
   if (settings.topicPrefix.length() == 0) settings.topicPrefix = "esp32_sht31/" + deviceId;
   stateTopic = settings.topicPrefix + "/state";
   availabilityTopic = settings.topicPrefix + "/availability";
+  setupApCommandTopic = settings.topicPrefix + "/setup_ap/set";
+  mqtt.setCallback(handleMqttMessage);
 
-  Wire.begin(SDA_PIN, SCL_PIN);
-  sensorReady = sht31.begin(0x44);
-  if (!sensorReady) sensorReady = sht31.begin(0x45);
-  if (!sensorReady) {
-    Serial.println(F("SHT31 tidak ditemukan pada alamat 0x44 atau 0x45"));
-  }
-
+  // Make configuration available before probing external sensor hardware.
   if (settings.wifiSsid.length() != 0) connectWifi(15000);
   if (WiFi.status() != WL_CONNECTED) startSetupAP();
   setupWebServer();
 
+  Serial.println(F("[I2C] Inisialisasi SHT31"));
+  if (Wire.begin(SDA_PIN, SCL_PIN)) {
+    Wire.setTimeOut(50);
+    sensorReady = sht31.begin(0x44);
+    if (!sensorReady) sensorReady = sht31.begin(0x45);
+  } else {
+    Serial.println(F("[I2C] Gagal memulai bus"));
+  }
+  if (!sensorReady) {
+    Serial.println(F("SHT31 tidak ditemukan pada alamat 0x44 atau 0x45"));
+  }
+
   if (WiFi.status() == WL_CONNECTED && settings.mqttHost.length() != 0) connectMqtt();
   lastWifiAttempt = millis();
   lastMqttAttempt = millis();
+  Serial.println(F("[BOOT] Setup selesai"));
 }
 
 void loop() {
   webServer.handleClient();
+  handleSetupApCommand();
 
   uint32_t now = millis();
   if (WiFi.status() != WL_CONNECTED) {
     if (disconnectedSince == 0) disconnectedSince = now;
-    if (settings.wifiSsid.length() != 0 && now - lastWifiAttempt >= WIFI_RETRY_INTERVAL_MS) {
+    if (settings.wifiSsid.length() != 0 && now - lastWifiAttempt >= WIFI_RETRY_INTERVAL_MS &&
+        WiFi.scanComplete() != WIFI_SCAN_RUNNING) {
       lastWifiAttempt = now;
       WiFi.begin(settings.wifiSsid.c_str(), settings.wifiPassword.c_str());
     }
     if (now - disconnectedSince >= WIFI_AP_FALLBACK_MS) startSetupAP();
-  } else if (setupApActive) {
+  } else if (setupApActive && !mqttSetupApActive) {
     stopSetupAP();
   }
 
